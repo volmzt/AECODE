@@ -1,0 +1,348 @@
+name: Build APK from ZIP
+
+# Self-contained workflow. Put THIS file at .github/workflows/build-from-zip.yml, then upload a
+# source ZIP into incoming/ and commit: the build starts by itself, unpacks the ZIP safely and
+# builds the debug APK. You can also start it by hand (Actions -> Build APK from ZIP -> Run workflow).
+# Keep only ONE zip in incoming/ (replace it to build a new version), or give the path when
+# running manually.
+
+on:
+  push:
+    paths:
+      - "incoming/*.zip"
+  workflow_dispatch:
+    inputs:
+      source_zip_path:
+        description: "Optional: path of a source ZIP inside the repository, e.g. incoming/AECODE-source.zip"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-from-zip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_ZIP_PATH: ${{ inputs.source_zip_path }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write unpack script
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cat > "$RUNNER_TEMP/prepare_source.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Locate (and if needed safely unpack) the Android Gradle project to build.
+
+          Decision order:
+            1. --zip PATH given          -> unpack that archive.
+            2. settings.gradle(.kts) in the repository root -> build the repository itself.
+            3. exactly one incoming/*.zip -> unpack it.
+            4. otherwise                 -> fail with a clear message.
+
+          The archive is unpacked into a separate directory (default .aecode-src), never into the
+          repository root, so it cannot overwrite .github/ workflows or repository credentials.
+
+          Prints key=value lines (project_dir, source, zip) suitable for $GITHUB_OUTPUT.
+          Only the Python standard library is used.
+          """
+          import argparse
+          import os
+          import re
+          import shutil
+          import stat
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          MAX_ENTRIES = 50_000
+          MAX_TOTAL_BYTES = 1500 * 1024 * 1024
+          MAX_ENTRY_BYTES = 500 * 1024 * 1024
+          SKIP_ROOTS = {".git", "__MACOSX"}
+          SETTINGS_NAMES = ("settings.gradle.kts", "settings.gradle")
+          IGNORED_DIRS = {"build", ".gradle", "node_modules", ".git", ".idea"}
+
+
+          class PrepareError(Exception):
+              pass
+
+
+          def validate_name(name: str) -> PurePosixPath:
+              if not name or "\x00" in name:
+                  raise PrepareError(f"invalid entry name in archive: {name!r}")
+              if "\\" in name:
+                  raise PrepareError(f"backslash in entry name: {name!r}")
+              if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                  raise PrepareError(f"absolute path in archive: {name!r}")
+              p = PurePosixPath(name)
+              if ".." in p.parts:
+                  raise PrepareError(f"path traversal in archive: {name!r}")
+              return p
+
+
+          def safe_extract(zip_path: str, dest: str) -> int:
+              """Extract with Zip Slip, symlink, duplicate and zip-bomb protection. Returns file count."""
+              if not os.path.isfile(zip_path):
+                  raise PrepareError(f"archive not found: {zip_path}")
+              if not zipfile.is_zipfile(zip_path):
+                  raise PrepareError(f"not a valid ZIP archive: {zip_path}")
+              dest_real = os.path.realpath(dest)
+              os.makedirs(dest_real, exist_ok=True)
+              seen = set()
+              total = 0
+              files = 0
+              with zipfile.ZipFile(zip_path) as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_ENTRIES:
+                      raise PrepareError(f"archive has more than {MAX_ENTRIES} entries")
+                  bad = zf.testzip()
+                  if bad is not None:
+                      raise PrepareError(f"archive is corrupted (bad entry: {bad})")
+                  for info in infos:
+                      rel = validate_name(info.filename)
+                      if rel.parts and rel.parts[0] in SKIP_ROOTS:
+                          continue  # never import foreign .git data or macOS metadata
+                      mode = (info.external_attr >> 16) & 0xFFFF
+                      if stat.S_ISLNK(mode):
+                          raise PrepareError(f"symbolic link in archive: {info.filename!r}")
+                      target = os.path.realpath(os.path.join(dest_real, *rel.parts))
+                      if target != dest_real and not target.startswith(dest_real + os.sep):
+                          raise PrepareError(f"entry escapes destination: {info.filename!r}")
+                      if target in seen:
+                          raise PrepareError(f"duplicate entry: {info.filename!r}")
+                      seen.add(target)
+                      if info.is_dir():
+                          os.makedirs(target, exist_ok=True)
+                          continue
+                      if info.file_size > MAX_ENTRY_BYTES:
+                          raise PrepareError(f"entry too large: {info.filename!r}")
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      written = 0
+                      with zf.open(info) as src, open(target, "wb") as out:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              written += len(chunk)
+                              total += len(chunk)
+                              if written > MAX_ENTRY_BYTES or total > MAX_TOTAL_BYTES:
+                                  raise PrepareError("archive is too large when unpacked (zip bomb protection)")
+                              out.write(chunk)
+                      files += 1
+              return files
+
+
+          def find_candidates(base: str, max_depth: int = 4):
+              found = []
+              base = os.path.abspath(base)
+              for dirpath, dirnames, filenames in os.walk(base):
+                  depth = os.path.relpath(dirpath, base).count(os.sep) if dirpath != base else 0
+                  dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+                  if depth >= max_depth:
+                      dirnames[:] = []
+                  if any(n in filenames for n in SETTINGS_NAMES):
+                      found.append((depth, dirpath))
+              return sorted(found)
+
+
+          def pick_root(base: str) -> str:
+              cands = find_candidates(base)
+              if not cands:
+                  raise PrepareError(
+                      "no settings.gradle(.kts) found in the archive (searched 4 levels deep). "
+                      "Is this an Android Gradle project?"
+                  )
+              best = cands[0][0]
+              top = [p for d, p in cands if d == best]
+              if len(top) > 1:
+                  raise PrepareError(
+                      "project root is ambiguous, several Gradle roots at the same depth: "
+                      + ", ".join(os.path.relpath(p, base) for p in top)
+                  )
+              return top[0]
+
+
+          def has_android_app(root: str) -> bool:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  depth = os.path.relpath(dirpath, root).count(os.sep) if dirpath != root else 0
+                  dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+                  if depth >= 3:
+                      dirnames[:] = []
+                  for n in filenames:
+                      if n in ("build.gradle", "build.gradle.kts"):
+                          try:
+                              with open(os.path.join(dirpath, n), encoding="utf-8", errors="replace") as f:
+                                  if "com.android.application" in f.read():
+                                      return True
+                          except OSError:
+                              pass
+              return False
+
+
+          def ensure_wrapper(project: str, repo_root: str) -> str:
+              """Make sure gradlew + wrapper jar exist. Copies the repository's wrapper if the archive has none."""
+              gradlew = os.path.join(project, "gradlew")
+              jar = os.path.join(project, "gradle", "wrapper", "gradle-wrapper.jar")
+              props = os.path.join(project, "gradle", "wrapper", "gradle-wrapper.properties")
+              if os.path.isfile(gradlew) and os.path.isfile(jar) and os.path.isfile(props):
+                  os.chmod(gradlew, os.stat(gradlew).st_mode | 0o111)
+                  return "project"
+              same = os.path.realpath(project) == os.path.realpath(repo_root)
+              src_gradlew = os.path.join(repo_root, "gradlew")
+              src_wrap = os.path.join(repo_root, "gradle", "wrapper")
+              if same or not (os.path.isfile(src_gradlew) and os.path.isdir(src_wrap)):
+                  raise PrepareError(
+                      "Gradle wrapper is missing (gradlew, gradle/wrapper/gradle-wrapper.jar, "
+                      "gradle-wrapper.properties). Add it to the project."
+                  )
+              os.makedirs(os.path.join(project, "gradle"), exist_ok=True)
+              shutil.copy2(src_gradlew, gradlew)
+              gw_bat = os.path.join(repo_root, "gradlew.bat")
+              if os.path.isfile(gw_bat):
+                  shutil.copy2(gw_bat, os.path.join(project, "gradlew.bat"))
+              shutil.copytree(src_wrap, os.path.join(project, "gradle", "wrapper"), dirs_exist_ok=True)
+              os.chmod(gradlew, os.stat(gradlew).st_mode | 0o111)
+              return "repository"
+
+
+          def main(argv=None) -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--zip", default="", help="path of a source ZIP (relative to the repository root)")
+              ap.add_argument("--repo-root", default=".")
+              ap.add_argument("--out", default=".aecode-src", help="extraction directory (inside the repo root)")
+              ap.add_argument("--incoming", default="incoming")
+              args = ap.parse_args(argv)
+
+              repo = os.path.realpath(args.repo_root)
+              zip_arg = args.zip.strip()
+              zip_path = ""
+              source = "repository"
+
+              if zip_arg:
+                  zip_path = os.path.realpath(os.path.join(repo, zip_arg))
+                  if zip_path != repo and not zip_path.startswith(repo + os.sep):
+                      raise PrepareError("source_zip_path must point inside the repository")
+                  source = "zip"
+              elif any(os.path.isfile(os.path.join(repo, n)) for n in SETTINGS_NAMES):
+                  source = "repository"
+              else:
+                  inc = os.path.join(repo, args.incoming)
+                  zips = sorted(f for f in (os.listdir(inc) if os.path.isdir(inc) else []) if f.lower().endswith(".zip"))
+                  if len(zips) == 1:
+                      zip_path = os.path.join(inc, zips[0])
+                      source = "zip"
+                  elif len(zips) > 1:
+                      raise PrepareError(
+                          f"several archives in {args.incoming}/: {', '.join(zips)}. "
+                          "Run the workflow manually and set source_zip_path."
+                      )
+                  else:
+                      raise PrepareError(
+                          "no Gradle project found: there is no settings.gradle(.kts) in the repository root "
+                          f"and no ZIP in {args.incoming}/. Upload the project or a source ZIP."
+                      )
+
+              if source == "zip":
+                  out = os.path.realpath(os.path.join(repo, args.out))
+                  if out == repo or not out.startswith(repo + os.sep):
+                      raise PrepareError("--out must be a subdirectory of the repository")
+                  if os.path.exists(out):
+                      shutil.rmtree(out)
+                  count = safe_extract(zip_path, out)
+                  print(f"extracted {count} files from {os.path.relpath(zip_path, repo)}", file=sys.stderr)
+                  project = pick_root(out)
+              else:
+                  project = repo
+
+              if not has_android_app(project):
+                  raise PrepareError("no Android application module found (no build file applies com.android.application)")
+              wrapper_from = ensure_wrapper(project, repo)
+              print(f"project root: {os.path.relpath(project, repo) or '.'} (wrapper from {wrapper_from})", file=sys.stderr)
+
+              rel = os.path.relpath(project, repo)
+              print(f"project_dir={rel}")
+              print(f"source={source}")
+              print(f"zip={os.path.relpath(zip_path, repo) if zip_path else ''}")
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except PrepareError as e:
+                  print(f"ERROR: {e}", file=sys.stderr)
+                  sys.exit(2)
+          PYEOF
+
+      - name: Unpack ZIP and locate the Gradle project
+        id: prepare
+        run: |
+          python3 "$RUNNER_TEMP/prepare_source.py" --zip "$SOURCE_ZIP_PATH" | tee "$RUNNER_TEMP/prepare.out"
+          cat "$RUNNER_TEMP/prepare.out" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests and debug APK
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          ./gradlew --continue --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee "$RUNNER_TEMP/logs/gradle-build.log"
+
+      - name: Verify APK and write checksum
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          mapfile -t apks < <(find . -path '*/build/outputs/apk/debug/*.apk' -not -name '*unaligned*' | sort)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one debug APK, found ${#apks[@]}"
+            exit 1
+          fi
+          unzip -tq "${apks[0]}"
+          out="$GITHUB_WORKSPACE/dist/debug-apk"
+          mkdir -p "$out"
+          cp "${apks[0]}" "$out/AECODE-MOBILE-debug.apk"
+          (cd "$out" && sha256sum AECODE-MOBILE-debug.apk > AECODE-MOBILE-debug.apk.sha256)
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AECODE-MOBILE-debug-apk
+          path: dist/debug-apk/*
+          if-no-files-found: error
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AECODE-MOBILE-reports
+          path: |
+            **/build/reports/tests/
+            **/build/test-results/
+          if-no-files-found: ignore
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AECODE-MOBILE-build-logs
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: ignore
